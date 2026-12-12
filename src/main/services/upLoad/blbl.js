@@ -116,7 +116,7 @@ async function handleBlblCover(page) {
 }
 
 // 不使用依赖屏幕坐标或 requestAnimationFrame 的长等待；隐藏窗口也能处理下拉菜单。
-async function waitBlblSelector(page, selector, visible = false) {
+async function pollBlblSelector(page, selector, visible = false) {
   // 参数显式传入页面函数，避免打包后闭包变量名失效。
   const deadline = Date.now() + 15000;
   while (Date.now() < deadline) {
@@ -128,10 +128,42 @@ async function waitBlblSelector(page, selector, visible = false) {
       const box = el.getBoundingClientRect();
       return style.display !== "none" && style.visibility !== "hidden" && box.width > 0 && box.height > 0;
     }, selector, visible);
-    if (found) return;
+    if (found) return true;
     await page.waitForTimeout(250);
   }
-  throw new Error(`哔哩哔哩页面控件未就绪：${selector}`);
+  return false;
+}
+
+async function waitBlblSelector(page, selector, visible = false) {
+  if (!await pollBlblSelector(page, selector, visible)) {
+    throw new Error(`哔哩哔哩页面控件未就绪：${selector}`);
+  }
+}
+
+const BLBL_TITLE = '.input-instance input[placeholder="请输入稿件标题"]';
+
+// 选完文件仍可能停留在上传页。给正常的页面切换留出时间，不代替用户恢复或丢弃暂存。
+async function waitBlblEditor(page) {
+  const ready = await pollBlblSelector(page, BLBL_TITLE, true);
+  await assertBlblReady(page);
+  const pending = await page.evaluate(() => {
+    for (const box of document.querySelectorAll("div,section,[role=alert]")) {
+      if (!box.textContent.includes("未提交的视频")) continue;
+      const rect = box.getBoundingClientRect();
+      const style = box.ownerDocument.defaultView.getComputedStyle(box);
+      if (!rect.width || !rect.height || style.display === "none" || style.visibility === "hidden") continue;
+      const text = (box.innerText || box.textContent).replace(/\s+/g, "");
+      const match = text.match(/^本地浏览器存在([1-9]\d*)个未提交的视频(?:继续编辑不用了|不用了继续编辑)$/);
+      if (match) return match[1];
+    }
+    return "";
+  });
+  if (ready && !pending) return;
+  const error = new Error(pending
+    ? `哔哩哔哩提示本地浏览器存在 ${pending} 个未提交的视频，请本人核对暂存。已停止输入和投稿`
+    : "哔哩哔哩选取文件后未进入投稿编辑页，请检查上传页提示。已停止输入和投稿");
+  error.needsAttention = true;
+  throw error;
 }
 
 async function clickBlblSelector(page, selector) {
@@ -277,7 +309,8 @@ export default async function (page, data, window, event) {
     await pausePublishStep(page, data, "fileSelected");
     await page.waitForTimeout(500);
     await assertBlblReady(page);
-    await fillVerifiedText(page, '.input-instance input[placeholder="请输入稿件标题"]', text.title);
+    await waitBlblEditor(page);
+    await fillVerifiedText(page, BLBL_TITLE, text.title);
     await pausePublishStep(page, data, "title");
     await selectBlblCreativeStatement(page, data);
     await pausePublishStep(page, data, "declaration");
